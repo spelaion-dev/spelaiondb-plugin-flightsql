@@ -20,8 +20,9 @@ says only what is different in this repository.
     `CommandStatementQuery`, its results read with `DoGet` from each endpoint. **Results on
     another server (an endpoint with a location) are refused**: nothing leaves SpelaionDB's
     route. A cancel ends the gRPC call and sends `CancelFlightInfo`. Failures are told apart by
-    their gRPC status (`Unavailable` loses the connection). The catalog comes from Flight SQL's
-    metadata calls; their name filters are patterns, so only exact names are kept. A
+    their gRPC status (`Unavailable`, or a call whose connection broke under it, which tonic
+    reports as `Unknown` with its transport error as the source, loses the connection). The
+    catalog comes from Flight SQL's metadata calls; their name filters are patterns, so only exact names are kept. A
     connection's database goes with every call (handshake, statements, results, metadata and
     cancels) as a `database` header, which InfluxDB 3 chooses its database by; the metadata
     calls filter by it as a catalog only when the server lists it as one.
@@ -33,6 +34,10 @@ says only what is different in this repository.
   login and the route, against GizmoSQL (as `gizmosql` and as `flightsql`) and Dremio.
   `tests/influxdb.rs`: InfluxDB 3 Core as `flightsql`, its database chosen by the header.
   `tests/conformance.rs`: SpelaionDB's conformance set for each engine, and `plugin.toml`.
+  `tests/once.rs`: each statement goes once, as `CommandStatementQuery`, never as
+  `CommandStatementUpdate` and never again after a refusal or a lost connection (SpelaionDB's
+  ADR-079, point 7), against a counting Flight SQL server of the test's own behind a relay it
+  can cut. It needs no service and always runs.
 - `testing/compose.yaml` and `ci/services.sh`: the test servers (GizmoSQL on 31337, Dremio on
   32010 with its first user made by the script, InfluxDB 3 Core on 18181), pinned by digest,
   each with its memory capped.

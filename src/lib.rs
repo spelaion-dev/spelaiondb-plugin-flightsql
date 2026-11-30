@@ -241,8 +241,9 @@ struct FlightSqlConnection {
 }
 
 /// What a call's failure means, by its gRPC status: the server or the route gone
-/// (`Unavailable`) loses the connection, a cancel is a cancel, a login that is no longer good is
-/// a connection error, and anything else is the server refusing the statement (its code kept).
+/// (`Unavailable`, or a call whose connection broke under it) loses the connection, a cancel is
+/// a cancel, a login that is no longer good is a connection error, and anything else is the
+/// server refusing the statement (its code kept).
 fn classify(error: FlightError, scrub: &Scrub, closed: &AtomicBool) -> DriverError {
     let FlightError::Tonic(status) = error else {
         return DriverError::Database {
@@ -259,6 +260,16 @@ fn classify(error: FlightError, scrub: &Scrub, closed: &AtomicBool) -> DriverErr
     } else {
         message
     };
+    // A connection that breaks while a call waits for its answer reaches here as `Unknown`, "transport
+    // error", the transport's own error as its source: the server never answered, and the
+    // statement may have run. It is a lost connection, never the server refusing it (SDB-471).
+    if broke_under_the_call(&status) {
+        closed.store(true, Ordering::SeqCst);
+        return DriverError::Connection(format!(
+            "the connection to the server was lost while it ran the statement, which may have \
+             run: {message}"
+        ));
+    }
     match status.code() {
         Code::Unavailable => {
             closed.store(true, Ordering::SeqCst);
@@ -274,6 +285,19 @@ fn classify(error: FlightError, scrub: &Scrub, closed: &AtomicBool) -> DriverErr
             position: None,
         },
     }
+}
+
+/// Whether `status` is tonic's account of the connection failing under a call, rather than an
+/// answer of the server's: a status the server sent carries no transport error as its source.
+fn broke_under_the_call(status: &tonic::Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::transport::Error>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 impl FlightSqlConnection {
