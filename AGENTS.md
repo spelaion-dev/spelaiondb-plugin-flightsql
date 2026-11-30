@@ -33,6 +33,10 @@ says only what is different in this repository.
 - `tests/flightsql.rs`: values and their types, large results, errors, cancel, the catalog, the
   login and the route, against GizmoSQL (as `gizmosql` and as `flightsql`) and Dremio.
   `tests/influxdb.rs`: InfluxDB 3 Core as `flightsql`, its database chosen by the header.
+  `tests/dremio_reading.rs`: how Dremio reads SQL (strings, names, comments, one statement per
+  request), what changes data and that it has no read-only barrier: the evidence for
+  SpelaionDB's `dremio` dialect (SDB-472). Its `UPDATE` needs Dremio's direct memory above
+  1 GiB; the compose file leaves it uncapped.
   `tests/conformance.rs`: SpelaionDB's conformance set for each engine, and `plugin.toml`.
   `tests/once.rs`: each statement goes once, as `CommandStatementQuery`, never as
   `CommandStatementUpdate` and never again after a refusal or a lost connection (SpelaionDB's
