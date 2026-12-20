@@ -240,10 +240,11 @@ struct FlightSqlConnection {
     scrub: Scrub,
 }
 
-/// What a call's failure means, by its gRPC status: the server or the route gone
-/// (`Unavailable`, or a call whose connection broke under it) loses the connection, a cancel is
-/// a cancel, a login that is no longer good is a connection error, and anything else is the
-/// server refusing the statement (its code kept).
+/// What a call's failure means, by its gRPC status: the route gone (a call whose connection
+/// failed or broke under it, which tonic reports with the error it came from as the status's
+/// source) loses the connection, a cancel is a cancel, a login that is no longer good is a
+/// connection error, and any status the server sent, `Unavailable` included, is the server
+/// refusing the statement on a connection that still works (its code kept).
 fn classify(error: FlightError, scrub: &Scrub, closed: &AtomicBool) -> DriverError {
     let FlightError::Tonic(status) = error else {
         return DriverError::Database {
@@ -271,7 +272,12 @@ fn classify(error: FlightError, scrub: &Scrub, closed: &AtomicBool) -> DriverErr
         ));
     }
     match status.code() {
-        Code::Unavailable => {
+        // An `Unavailable` tonic made itself (it could not connect, a keep-alive went
+        // unanswered, the stream was refused) carries the error it came from: the route is gone.
+        // One the server sent carries none: it is the server's answer, on a connection that
+        // works. Dremio sends it for a query it cancelled for exceeding its memory limits, and
+        // the next statement runs (SDB-553).
+        Code::Unavailable if std::error::Error::source(&*status).is_some() => {
             closed.store(true, Ordering::SeqCst);
             DriverError::Connection(message)
         }
@@ -770,7 +776,62 @@ async fn cancel_on_server(channel: &Channel, calls: &Calls, info: &FlightInfo) {
 
 #[cfg(test)]
 mod tests {
-    use super::database_header;
+    use super::{Scrub, classify, database_header};
+    use arrow_flight::error::FlightError;
+    use spelaion_driver_api::DriverError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An error tonic found a status in, as when it could not reach the server: the status it
+    /// gives keeps this error as its source.
+    #[derive(Debug)]
+    struct Unreachable(tonic::Status);
+
+    impl std::fmt::Display for Unreachable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("connection refused")
+        }
+    }
+
+    impl std::error::Error for Unreachable {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// `Unavailable` as the server's answer is the server's error, and the connection stays;
+    /// `Unavailable` that tonic made of a failure on the way loses it (SDB-553).
+    #[test]
+    fn unavailable_from_the_server_is_its_error_and_from_the_route_a_lost_connection() {
+        let message = "Query was cancelled because it exceeded the memory limits set by the \
+                       administrator.";
+        let closed = AtomicBool::new(false);
+        let error = classify(
+            FlightError::Tonic(Box::new(tonic::Status::unavailable(message))),
+            &Scrub(None),
+            &closed,
+        );
+        match error {
+            DriverError::Database {
+                code, message: m, ..
+            } => {
+                assert_eq!(code.as_deref(), Some("Unavailable"));
+                assert_eq!(m, message);
+            }
+            other => panic!("not the server's error: {other:?}"),
+        }
+        assert!(!closed.load(Ordering::SeqCst));
+
+        let made = tonic::Status::from_error(Box::new(Unreachable(tonic::Status::unavailable(
+            "tcp connect error",
+        ))));
+        assert_eq!(made.code(), tonic::Code::Unavailable);
+        let error = classify(FlightError::Tonic(Box::new(made)), &Scrub(None), &closed);
+        assert!(
+            matches!(error, DriverError::Connection(_)),
+            "not a lost connection: {error:?}"
+        );
+        assert!(closed.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn the_database_header_is_sent_only_for_a_name_a_header_can_carry() {

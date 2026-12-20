@@ -1321,6 +1321,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hyper-util",
+ "prost",
  "rustls",
  "rustls-native-certs",
  "spelaion-driver-api",
