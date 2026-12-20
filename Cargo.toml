@@ -39,6 +39,8 @@ tonic = { version = "0.14", default-features = false, features = ["transport", "
 [dev-dependencies]
 # The conformance set every plugin runs against its own program (tests/conformance.rs).
 spelaion-plugin-host = { git = "https://github.com/spelaion-dev/spelaiondb", tag = "plugin-sdk-v0.2.0" }
+# Arrow Flight's own (already in the build through arrow-flight): tests/once.rs encodes a ticket.
+prost = "0.14"
 
 [lints.rust]
 unsafe_code = "forbid"

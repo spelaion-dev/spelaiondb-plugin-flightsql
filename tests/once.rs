@@ -14,9 +14,12 @@ use std::time::Duration;
 use arrow::datatypes::Schema;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
-use arrow_flight::sql::{CommandStatementQuery, CommandStatementUpdate};
-use arrow_flight::{Action, FlightDescriptor, FlightInfo, PutResult, Ticket};
+use arrow_flight::sql::{
+    CommandStatementQuery, CommandStatementUpdate, ProstMessageExt, TicketStatementQuery,
+};
+use arrow_flight::{Action, FlightDescriptor, FlightEndpoint, FlightInfo, PutResult, Ticket};
 use futures_util::{Stream, TryStreamExt};
+use prost::Message;
 use spelaion_driver_api::{
     ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, TlsMode,
 };
@@ -33,6 +36,8 @@ struct Seen {
     queries: Vec<String>,
     /// The text of every `CommandStatementUpdate`.
     updates: Vec<String>,
+    /// The statement of every ticket whose results were asked for.
+    results: Vec<String>,
     /// Every other `DoPut`, and every action, by what it was.
     other: Vec<String>,
 }
@@ -46,6 +51,11 @@ enum Answer {
     RefuseOnQuery,
     /// It accepts it and the connection then goes: the server stops before it answers.
     DropAfterAccepting,
+    /// It answers `Unavailable` to an `UPDATE` when asked to run it, and runs anything else:
+    /// Dremio's answer to a query it cancelled for exceeding its memory limits.
+    UnavailableOnQuery,
+    /// The same, when asked for the results (`DoGet`), which is where Dremio sends it.
+    UnavailableOnResults,
 }
 
 #[derive(Clone)]
@@ -58,6 +68,16 @@ struct Counting {
 
 const REFUSAL: &str = "this server runs changes only as update requests (CommandStatementUpdate)";
 
+/// Dremio's words for a query it cancelled for exceeding its memory limits.
+const OVER_MEMORY: &str =
+    "Query was cancelled because it exceeded the memory limits set by the administrator.";
+
+fn empty_info() -> Result<FlightInfo, Status> {
+    FlightInfo::new()
+        .try_with_schema(&Schema::empty())
+        .map_err(|e| Status::internal(e.to_string()))
+}
+
 #[tonic::async_trait]
 impl FlightSqlService for Counting {
     type FlightService = Counting;
@@ -68,19 +88,42 @@ impl FlightSqlService for Counting {
         _request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         self.seen.lock().unwrap().queries.push(query.query.clone());
+        let over_memory = query.query.starts_with("UPDATE");
         match self.answer {
-            Answer::Empty => Ok(Response::new(
-                FlightInfo::new()
-                    .try_with_schema(&Schema::empty())
-                    .map_err(|e| Status::internal(e.to_string()))?,
-            )),
+            Answer::Empty => Ok(Response::new(empty_info()?)),
             Answer::RefuseOnQuery => Err(Status::invalid_argument(REFUSAL)),
+            Answer::UnavailableOnQuery if over_memory => Err(Status::unavailable(OVER_MEMORY)),
+            Answer::UnavailableOnResults if over_memory => {
+                // Its results are read with the statement's ticket, refused there.
+                let ticket = TicketStatementQuery {
+                    statement_handle: query.query.into_bytes().into(),
+                };
+                Ok(Response::new(empty_info()?.with_endpoint(
+                    FlightEndpoint::new().with_ticket(Ticket::new(ticket.as_any().encode_to_vec())),
+                )))
+            }
+            Answer::UnavailableOnQuery | Answer::UnavailableOnResults => {
+                Ok(Response::new(empty_info()?))
+            }
             Answer::DropAfterAccepting => {
                 self.accepted.notify_one();
                 // The server is stopped from outside while this waits: no answer ever comes.
                 std::future::pending().await
             }
         }
+    }
+
+    async fn do_get_statement(
+        &self,
+        ticket: TicketStatementQuery,
+        _request: Request<Ticket>,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        self.seen
+            .lock()
+            .unwrap()
+            .results
+            .push(String::from_utf8_lossy(&ticket.statement_handle).into_owned());
+        Err(Status::unavailable(OVER_MEMORY))
     }
 
     async fn do_put_statement_update(
@@ -369,5 +412,62 @@ async fn a_connection_lost_after_a_statement_was_accepted_sends_nothing_again() 
             driver.engine(),
             seen.other
         );
+    }
+}
+
+/// A server that answers a statement with `Unavailable`, as Dremio does for a query it cancelled
+/// for exceeding its memory limits, whether it says so when asked to run the statement or when
+/// asked for its results: the plugin reports the server's error and keeps the connection, the
+/// statement is not sent again, and the next statement runs on the same connection (SDB-553).
+#[tokio::test]
+async fn unavailable_from_the_server_is_its_error_and_the_connection_stays() {
+    for answer in [Answer::UnavailableOnQuery, Answer::UnavailableOnResults] {
+        for driver in drivers() {
+            let server = Running::start(answer).await;
+            let connection = server.connect(&driver).await;
+            let sql = "UPDATE big SET a = a + 1";
+            let error = run(connection.as_ref(), sql)
+                .await
+                .expect_err("the server cancelled it");
+            match &error {
+                DriverError::Database { code, message, .. } => {
+                    assert_eq!(code.as_deref(), Some("Unavailable"), "{}", driver.engine());
+                    assert_eq!(message, OVER_MEMORY, "{}", driver.engine());
+                }
+                other => panic!("{}: not the server's error: {other:?}", driver.engine()),
+            }
+            assert!(!connection.is_closed(), "{}: closed", driver.engine());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let events = run(connection.as_ref(), "SELECT 1")
+                .await
+                .unwrap_or_else(|e| panic!("{}: the next statement: {e}", driver.engine()));
+            assert!(
+                matches!(events.last(), Some(ExecEvent::Done { .. })),
+                "{}: {events:?}",
+                driver.engine()
+            );
+            let seen = server.seen.lock().unwrap();
+            assert_eq!(seen.queries, [sql, "SELECT 1"], "{}", driver.engine());
+            let results: &[&str] = match answer {
+                Answer::UnavailableOnResults => &[sql],
+                Answer::UnavailableOnQuery
+                | Answer::Empty
+                | Answer::RefuseOnQuery
+                | Answer::DropAfterAccepting => &[],
+            };
+            assert_eq!(seen.results, results, "{}", driver.engine());
+            assert!(
+                seen.updates.is_empty(),
+                "{}: {:?}",
+                driver.engine(),
+                seen.updates
+            );
+            assert!(
+                seen.other.is_empty(),
+                "{}: {:?}",
+                driver.engine(),
+                seen.other
+            );
+        }
     }
 }

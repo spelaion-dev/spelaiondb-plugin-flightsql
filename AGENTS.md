@@ -20,8 +20,11 @@ says only what is different in this repository.
     `CommandStatementQuery`, its results read with `DoGet` from each endpoint. **Results on
     another server (an endpoint with a location) are refused**: nothing leaves SpelaionDB's
     route. A cancel ends the gRPC call and sends `CancelFlightInfo`. Failures are told apart by
-    their gRPC status (`Unavailable`, or a call whose connection broke under it, which tonic
-    reports as `Unknown` with its transport error as the source, loses the connection). The
+    their gRPC status and where it came from: a call whose connection failed or broke under it
+    loses the connection (tonic then makes the status itself, `Unavailable` or `Unknown`, with
+    the transport's error as its source); a status the server sent has no source and is the
+    server's error on a connection that still works, `Unavailable` included (Dremio's answer to
+    a query it cancelled for exceeding its memory limits, SDB-553). The
     catalog comes from Flight SQL's metadata calls; their name filters are patterns, so only exact names are kept. A
     connection's database goes with every call (handshake, statements, results, metadata and
     cancels) as a `database` header, which InfluxDB 3 chooses its database by; the metadata
@@ -36,7 +39,8 @@ says only what is different in this repository.
   `tests/dremio_reading.rs`: how Dremio reads SQL (strings, names, comments, one statement per
   request), what changes data and that it has no read-only barrier: the evidence for
   SpelaionDB's `dremio` dialect (SDB-472). Its `UPDATE` needs Dremio's direct memory above
-  1 GiB; the compose file leaves it uncapped.
+  1 GiB; the compose file leaves it uncapped (below that, Dremio cancels it for memory with
+  gRPC's `Unavailable`, which `tests/once.rs` plays back).
   `tests/conformance.rs`: SpelaionDB's conformance set for each engine, and `plugin.toml`.
   `tests/once.rs`: each statement goes once, as `CommandStatementQuery`, never as
   `CommandStatementUpdate` and never again after a refusal or a lost connection (SpelaionDB's
