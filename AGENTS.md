@@ -24,7 +24,10 @@ says only what is different in this repository.
     loses the connection (tonic then makes the status itself, `Unavailable` or `Unknown`, with
     the transport's error as its source); a status the server sent has no source and is the
     server's error on a connection that still works, `Unavailable` included (Dremio's answer to
-    a query it cancelled for exceeding its memory limits, SDB-553). The
+    a query it cancelled for exceeding its memory limits, SDB-553). An HTTP 503 from a proxy
+    in front of the server (no `grpc-status`) reaches here the same way and is the server's
+    error too: nothing is sent again either way, and a route that is gone fails the next call
+    with the transport's error. The
     catalog comes from Flight SQL's metadata calls; their name filters are patterns, so only exact names are kept. A
     connection's database goes with every call (handshake, statements, results, metadata and
     cancels) as a `database` header, which InfluxDB 3 chooses its database by; the metadata
